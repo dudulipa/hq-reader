@@ -59,6 +59,7 @@ interface ReaderState extends ReadingMode {
   openNextIssue(): Promise<boolean>
   toggleChrome(): void
   dismissNotice(): void
+  flushProgress(): void
 }
 
 let openSeq = 0
@@ -262,6 +263,9 @@ export const useReaderStore = create<ReaderState>((set, get) => {
     },
 
     toggleChrome: () => set({ chrome: !get().chrome }),
-    dismissNotice: () => set({ notice: null })
+    dismissNotice: () => set({ notice: null }),
+    flushProgress() {
+      if (saveTimer) persist(true)
+    }
   }
 })
