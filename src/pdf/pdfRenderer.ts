@@ -39,8 +39,19 @@ export async function loadDocument(
   onError: (e: unknown) => void = () => undefined
 ): Promise<PDFDocumentProxy> {
   const initial = new Uint8Array(await blob.slice(0, RANGE_CHUNK_SIZE).arrayBuffer())
-  return getDocument({
-    range: new BlobRangeTransport(blob, initial, onError),
+  let loaded = false
+  let readError: unknown = null
+  let task: ReturnType<typeof getDocument> | null = null
+  const transport = new BlobRangeTransport(blob, initial, (e) => {
+    onError(e)
+    // Se o arquivo não pôde ser lido antes de abrir, cancela: senão a abertura fica esperando para sempre.
+    if (!loaded) {
+      readError = e
+      void task?.destroy()
+    }
+  })
+  const loadingTask = getDocument({
+    range: transport,
     length: blob.size,
     rangeChunkSize: RANGE_CHUNK_SIZE,
     disableAutoFetch: true,
@@ -50,7 +61,17 @@ export async function loadDocument(
     standardFontDataUrl: assetUrl('./pdfjs/standard_fonts/'),
     wasmUrl: assetUrl('./pdfjs/wasm/'),
     iccUrl: assetUrl('./pdfjs/iccs/')
-  }).promise
+  })
+  task = loadingTask
+  try {
+    const doc = await loadingTask.promise
+    loaded = true
+    return doc
+  } catch (e) {
+    // Libera o worker do PDF.js também quando a abertura falha (senha, arquivo corrompido...).
+    void loadingTask.destroy()
+    throw readError ?? e
+  }
 }
 
 // ---------------------------------------------------------------- Tamanhos de página

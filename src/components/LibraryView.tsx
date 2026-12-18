@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type DragEvent, type ReactNode } from 'react'
+import { useMemo, useRef, useState, type DragEvent, type ReactNode, type TouchEvent } from 'react'
 import { useBackLayer } from '../hooks'
 import {
   continueReading,
@@ -32,6 +32,49 @@ const isStandalone = (): boolean =>
 
 // ---------------------------------------------------------------- Cartões
 
+/**
+ * Toque longo pelo próprio app: o Safari do iPhone não avisa o toque longo como o Android
+ * (evento contextmenu), então sem isso o menu da edição só abria pelo botão ⋮.
+ */
+function useLongPress(onLongPress: () => void, ms = 500) {
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const fired = useRef(false)
+  const start = useRef<{ x: number; y: number } | null>(null)
+  const cancel = () => {
+    if (timer.current) clearTimeout(timer.current)
+    timer.current = null
+  }
+  return {
+    handlers: {
+      onTouchStart: (e: TouchEvent) => {
+        cancel()
+        fired.current = false
+        if (e.touches.length !== 1) return
+        start.current = { x: e.touches[0].clientX, y: e.touches[0].clientY }
+        timer.current = setTimeout(() => {
+          timer.current = null
+          fired.current = true
+          onLongPress()
+        }, ms)
+      },
+      // Só cancela se o dedo andar de verdade (rolar a lista), não num tremidinho.
+      onTouchMove: (e: TouchEvent) => {
+        const p = start.current
+        const t = e.touches[0]
+        if (!p || !t || Math.hypot(t.clientX - p.x, t.clientY - p.y) > 10) cancel()
+      },
+      onTouchEnd: cancel,
+      onTouchCancel: cancel
+    },
+    /** true se o toque foi longo (o menu já abriu e a edição não deve abrir). */
+    consumeClick: (): boolean => {
+      const was = fired.current
+      fired.current = false
+      return was
+    }
+  }
+}
+
 function ProgressBar({ value }: { value: number }) {
   return (
     <div className="h-1 overflow-hidden rounded bg-white/10">
@@ -47,6 +90,7 @@ function IssueCard({ issue, progress, onOpen, onMenu }: {
   onMenu(): void
 }) {
   const reading = progress && !progress.completed && progress.currentPage > 1
+  const longPress = useLongPress(onMenu)
   return (
     <div
       className="relative"
@@ -54,8 +98,14 @@ function IssueCard({ issue, progress, onOpen, onMenu }: {
         e.preventDefault()
         onMenu()
       }}
+      {...longPress.handlers}
     >
-      <button onClick={onOpen} className="block w-full text-left active:opacity-80">
+      <button
+        onClick={() => {
+          if (!longPress.consumeClick()) onOpen()
+        }}
+        className="block w-full text-left active:opacity-80"
+      >
         <div className="relative aspect-[2/3] overflow-hidden rounded-lg bg-panel-2 shadow-lg ring-1 ring-white/10">
           <Cover id={issue.id} title={issue.title} />
           {progress?.completed && (
@@ -160,7 +210,14 @@ export function LibraryView() {
     () => filterIssues(lib.issues, lib.progress, lib.query, lib.filter),
     [lib.issues, lib.progress, lib.query, lib.filter]
   )
-  const series = useMemo(() => groupBySeries(filtered, lib.progress), [filtered, lib.progress])
+  // O filtro escolhe quais séries aparecem, mas o "X de Y lidas" conta a série inteira.
+  const series = useMemo(() => {
+    const names = new Set(filtered.map((i) => i.series))
+    return groupBySeries(
+      lib.issues.filter((i) => names.has(i.series)),
+      lib.progress
+    )
+  }, [filtered, lib.issues, lib.progress])
   const seriesIssues = useMemo(
     () => (lib.openSeries ? sortIssues(filtered.filter((i) => i.series === lib.openSeries)) : []),
     [filtered, lib.openSeries]

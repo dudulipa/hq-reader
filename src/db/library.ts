@@ -18,6 +18,11 @@ export function titleFromFileName(name: string): string {
 const ISSUE_SUFFIX =
   /^(.*?)[\s\-–—_.,]*(?:#|n[º°o]\.?\s*|vol(?:ume)?\.?\s*|v\.?\s*|cap(?:[ií]tulo)?\.?\s*|ch(?:apter)?\.?\s*|ed(?:i[çc][ãa]o)?\.?\s*|issue\s*|parte\s*|part\s*)?\d+(?:[.,]\d+)?\s*$/i
 
+/** Capítulo no fim do nome, com prefixo ("Cap. 040", "Ch 12", "c001"). */
+const CHAPTER_END = /[\s\-–—_.,]+(?:cap(?:[ií]tulo)?|ch(?:apter)?|c)\.?\s*\d+(?:[.,]\d+)?$/i
+/** Volume no fim do nome ("Vol. 05", "v01"). */
+const VOLUME_END = /[\s\-–—_.,]+(?:vol(?:ume)?|v)\.?\s*\d+(?:[.,]\d+)?$/i
+
 /**
  * Deduz a série pelo nome do arquivo removendo tags entre colchetes/parênteses e o número
  * final da edição: "Turma da Mônica 012 (2019) [Scan].pdf" → "Turma da Mônica".
@@ -25,6 +30,11 @@ const ISSUE_SUFFIX =
 export function inferSeries(fileName: string): string {
   const base = titleFromFileName(fileName)
   const clean = base.replace(/\s*[[(][^\])]*[\])]\s*/g, ' ').replace(/\s+/g, ' ').trim() || base
+  // Mangá com volume e capítulo ("Naruto Vol. 05 Cap. 040"): tira os dois para não virar uma série por volume.
+  if (CHAPTER_END.test(clean)) {
+    const rest = clean.replace(CHAPTER_END, '').replace(VOLUME_END, '').replace(/[\s\-–—_.,:]+$/, '').trim()
+    if (rest) return rest
+  }
   const m = ISSUE_SUFFIX.exec(clean)
   const series = (m && m[1].trim() ? m[1] : clean).replace(/[\s\-–—_.,:]+$/, '').trim()
   return series || clean
@@ -55,6 +65,7 @@ export function describePdfError(e: unknown): string {
   if (name === 'PasswordException') return 'PDF protegido por senha'
   if (name === 'InvalidPDFException') return 'PDF corrompido ou inválido'
   if (name === 'QuotaExceededError') return 'sem espaço disponível no aparelho'
+  if (name === 'NotReadableError' || name === 'NotFoundError') return 'não foi possível ler o arquivo'
   return e instanceof Error ? e.message : String(e)
 }
 
@@ -82,11 +93,12 @@ export async function importFiles(
       skip('já está na biblioteca')
       continue
     }
-    if (!(await looksLikePdf(file))) {
-      skip('não é um arquivo PDF')
-      continue
-    }
     try {
+      // Ler o arquivo pode falhar (ex.: arquivo da nuvem que não baixou): pula só ele.
+      if (!(await looksLikePdf(file))) {
+        skip('não é um arquivo PDF')
+        continue
+      }
       const analysis = await analyze(file)
       const issue: Issue = {
         id: newId(),

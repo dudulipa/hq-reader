@@ -12,7 +12,12 @@ describe('nomes e séries', () => {
     ['One Piece - Cap 1045.pdf', 'One Piece'],
     ['Akira v01.pdf', 'Akira'],
     ['Watchmen.pdf', 'Watchmen'],
-    ['2001.pdf', '2001']
+    ['2001.pdf', '2001'],
+    ['Naruto Vol. 05 Cap. 040.pdf', 'Naruto'],
+    ['Naruto v01 c001.pdf', 'Naruto'],
+    ['One Piece - Vol 3 - Ch. 21.pdf', 'One Piece'],
+    ['Batman v2 001.pdf', 'Batman v2'],
+    ['Mac 2.pdf', 'Mac']
   ])('%s → %s', (file, series) => {
     expect(inferSeries(file)).toBe(series)
   })
