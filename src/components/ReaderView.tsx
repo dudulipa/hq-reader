@@ -34,7 +34,11 @@ function handleTap(e: MouseEvent) {
 
 // ---------------------------------------------------------------- Página única / dupla
 
-function PagedView({ doc, size }: { doc: PDFDocumentProxy; size: PageSize }) {
+function PagedView({ doc, size, containerRef }: {
+  doc: PDFDocumentProxy
+  size: PageSize
+  containerRef: RefObject<HTMLDivElement | null>
+}) {
   const { numPages, currentPage, view, fit, direction, zoom } = useReaderStore(
     useShallow((s) => ({
       numPages: s.numPages,
@@ -46,6 +50,8 @@ function PagedView({ doc, size }: { doc: PDFDocumentProxy; size: PageSize }) {
     }))
   )
   const slotRef = useRef<HTMLDivElement>(null)
+  /** Spread mostrado por último: ao trocar de página, a tela volta para o começo dela. */
+  const shownSpread = useRef<string | null>(null)
   const renderZoom = useDebounced(zoom, 160)
   const [shownZoom, setShownZoom] = useState(zoom)
   const [error, setError] = useState<string | null>(null)
@@ -64,7 +70,19 @@ function PagedView({ doc, size }: { doc: PDFDocumentProxy; size: PageSize }) {
       const scale = await scaleFor(pages)
       const canvases = await Promise.all(pages.map((n) => renderPage(doc, n, scale)))
       if (cancelled || !slotRef.current) return
+      // Uma página liberada da memória no meio do caminho sairia em branco: desenha de novo.
+      for (const [i, c] of canvases.entries()) {
+        if (c.width === 0) canvases[i] = await renderPage(doc, pages[i], scale)
+      }
+      if (cancelled || !slotRef.current) return
       slotRef.current.replaceChildren(...canvases)
+      const spreadKey = spreads[idx].join(',')
+      if (shownSpread.current !== spreadKey) {
+        shownSpread.current = spreadKey
+        const el = containerRef.current
+        // Página nova começa do topo (no mangá, pela direita), e não onde a anterior parou.
+        if (el) el.scrollTo({ top: 0, left: direction === 'rtl' ? el.scrollWidth : 0 })
+      }
       setShownZoom(renderZoom)
       setError(null)
       // Pré-carrega N+1 e N+2 (e a anterior) para virar a página sem espera.
@@ -81,7 +99,7 @@ function PagedView({ doc, size }: { doc: PDFDocumentProxy; size: PageSize }) {
     return () => {
       cancelled = true
     }
-  }, [doc, spreads, idx, direction, fit, renderZoom, size.w, size.h])
+  }, [doc, spreads, idx, direction, fit, renderZoom, size.w, size.h, containerRef])
 
   // Zoom suave: escala por CSS até a nova renderização ficar pronta.
   const zoomStyle =
@@ -141,7 +159,9 @@ function ScrollPage({ doc, n, base, avail, root }: {
       const size = await getPageSize(doc, n)
       if (cancelled) return
       setReal(size)
-      const canvas = await renderPage(doc, n, computeScale([size], avail, scrollFit, renderZoom))
+      const pageScale = computeScale([size], avail, scrollFit, renderZoom)
+      let canvas = await renderPage(doc, n, pageScale)
+      if (canvas.width === 0) canvas = await renderPage(doc, n, pageScale)
       if (!cancelled && ref.current) ref.current.replaceChildren(canvas)
     })().catch(() => undefined)
     return () => {
@@ -173,28 +193,73 @@ function ScrollView({ doc, size, containerRef }: {
     void getPageSize(doc, 1).then(setBase)
   }, [doc])
 
+  const columnRef = useRef<HTMLDivElement>(null)
+  /** Página no ponto de leitura (40% da altura) e quanto dela já passou: usado para não perder o lugar. */
+  const anchor = useRef<{ page: number; frac: number } | null>(null)
+
+  const captureAnchor = (root: HTMLElement): number => {
+    const mark = root.scrollTop + root.clientHeight * 0.4
+    let page = 1
+    let el: HTMLElement | null = null
+    for (const slot of root.querySelectorAll<HTMLElement>('[data-slot]')) {
+      if (slot.offsetTop <= mark) {
+        page = Number(slot.dataset.slot)
+        el = slot
+      } else break
+    }
+    anchor.current = { page, frac: el && el.offsetHeight > 0 ? (mark - el.offsetTop) / el.offsetHeight : 0 }
+    return page
+  }
+
   // Navegação explícita (slider, progresso salvo) → rola até a página.
   useEffect(() => {
     if (!base) return
+    const root = containerRef.current
     const page = useReaderStore.getState().currentPage
-    containerRef.current?.querySelector(`[data-slot="${page}"]`)?.scrollIntoView({ block: 'start' })
+    root?.querySelector(`[data-slot="${page}"]`)?.scrollIntoView({ block: 'start' })
+    if (root) captureAnchor(root)
   }, [jumpNonce, base, containerRef])
 
-  // Página atual = a que cruza 40% da altura visível.
+  // Zoom, girar o celular ou páginas com tamanho diferente mudam a altura de tudo:
+  // mantém a mesma página no ponto de leitura em vez de pular para outra.
+  useEffect(() => {
+    const root = containerRef.current
+    const column = columnRef.current
+    if (!root || !column) return
+    const ro = new ResizeObserver(() => {
+      const a = anchor.current
+      if (!a) return
+      const el = root.querySelector<HTMLElement>(`[data-slot="${a.page}"]`)
+      if (!el) return
+      const top = el.offsetTop + a.frac * el.offsetHeight - root.clientHeight * 0.4
+      if (Math.abs(root.scrollTop - top) > 1) root.scrollTop = top
+    })
+    ro.observe(column)
+    return () => ro.disconnect()
+  }, [base, containerRef])
+
+  // Página atual = a que cruza 40% da altura visível. No fim da rolagem: última página e tela de fim.
   useEffect(() => {
     const root = containerRef.current
     if (!root || !base) return
     let frame = 0
+    let endShown = false
     const onScroll = () => {
+      const page = captureAnchor(root)
       cancelAnimationFrame(frame)
       frame = requestAnimationFrame(() => {
-        const mark = root.scrollTop + root.clientHeight * 0.4
-        let page = 1
-        for (const el of root.querySelectorAll<HTMLElement>('[data-slot]')) {
-          if (el.offsetTop <= mark) page = Number(el.dataset.slot)
-          else break
+        const s = useReaderStore.getState()
+        const fromBottom = root.scrollHeight - root.clientHeight - root.scrollTop
+        if (fromBottom <= 4) {
+          s.setVisiblePage(s.numPages)
+          if (!endShown) {
+            endShown = true
+            s.reachEnd()
+          }
+          return
         }
-        useReaderStore.getState().setVisiblePage(page)
+        if (fromBottom > 200) endShown = false
+        s.setVisiblePage(page)
       })
     }
     root.addEventListener('scroll', onScroll, { passive: true })
@@ -206,7 +271,7 @@ function ScrollView({ doc, size, containerRef }: {
 
   if (!base || !containerRef.current) return null
   return (
-    <div className="flex w-max min-w-full flex-col items-center gap-0.5" onClick={handleTap}>
+    <div ref={columnRef} className="flex w-max min-w-full flex-col items-center gap-0.5" onClick={handleTap}>
       {Array.from({ length: numPages }, (_, i) => (
         <ScrollPage key={i + 1} doc={doc} n={i + 1} base={base} avail={avail} root={containerRef.current!} />
       ))}
@@ -551,7 +616,7 @@ export function ReaderView() {
             </div>
           </div>
         )}
-        {doc && !error && size.w > 0 && view !== 'scroll' && <PagedView doc={doc} size={size} />}
+        {doc && !error && size.w > 0 && view !== 'scroll' && <PagedView doc={doc} size={size} containerRef={containerRef} />}
         {doc && !error && size.w > 0 && view === 'scroll' && <ScrollView doc={doc} size={size} containerRef={containerRef} />}
       </div>
 

@@ -74,11 +74,20 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     // Pede ao navegador para não apagar os dados do app quando faltar espaço.
     await navigator.storage?.persist?.().catch(() => false)
     set({ importing: { done: 0, total: files.length, current: files[0].name }, lastImport: null })
-    const result = await library.importFiles(files, analyzePdf, (done, total, current) =>
-      set({ importing: { done, total, current } })
-    )
-    set({ issues: [...get().issues, ...result.imported], importing: null, lastImport: result })
-    void get().refreshStorage()
+    try {
+      const result = await library.importFiles(files, analyzePdf, (done, total, current) =>
+        set({ importing: { done, total, current } })
+      )
+      set({ issues: [...get().issues, ...result.imported], lastImport: result })
+    } catch (e) {
+      // Nunca deixa o aviso "Importando…" preso na tela.
+      set({
+        lastImport: { imported: [], skipped: [{ name: 'Importação', reason: library.describePdfError(e) }] }
+      })
+    } finally {
+      set({ importing: null })
+      void get().refreshStorage()
+    }
   },
 
   async removeIssue(id) {

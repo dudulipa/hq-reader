@@ -47,6 +47,8 @@ interface ReaderState extends ReadingMode {
   close(): void
   goTo(page: number): void
   setVisiblePage(page: number): void
+  /** Rolagem contínua chegou ao fim: mostra a tela de fim da edição. */
+  reachEnd(): void
   next(): void
   prev(): void
   setView(v: ViewMode): void
@@ -152,7 +154,9 @@ export const useReaderStore = create<ReaderState>((set, get) => {
           completed: progress?.completed ?? false,
           loading: false
         })
-        const start = progress && !progress.completed ? progress.currentPage : 1
+        // Retoma onde parou, inclusive numa releitura; só volta ao início se a última leitura chegou ao fim.
+        const finished = progress?.completed && normalize(progress.currentPage) >= normalize(doc.numPages)
+        const start = progress && !finished ? progress.currentPage : 1
         set({ currentPage: normalize(start), jumpNonce: get().jumpNonce + 1 })
         persist(true)
       } catch (e) {
@@ -175,6 +179,12 @@ export const useReaderStore = create<ReaderState>((set, get) => {
       if (!get().numPages) return
       set({ currentPage: normalize(page), atEnd: false, jumpNonce: get().jumpNonce + 1 })
       persist()
+    },
+
+    reachEnd() {
+      if (!get().numPages || get().atEnd) return
+      set({ atEnd: true })
+      persist(true)
     },
 
     setVisiblePage(page) {
@@ -227,6 +237,7 @@ export const useReaderStore = create<ReaderState>((set, get) => {
     setFit(fit) {
       set({ fit, zoom: 1 })
       savePrefs()
+      persist()
     },
 
     setDirection(direction) {

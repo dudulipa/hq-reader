@@ -40,6 +40,17 @@ describe('importação para o IndexedDB', () => {
     ])
   })
 
+  it('arquivo que não pode ser lido é pulado, sem travar a importação', async () => {
+    const bad = pdfFile('Nuvem 1.pdf', 'q')
+    bad.slice = () =>
+      ({
+        arrayBuffer: () => Promise.reject(Object.assign(new Error('x'), { name: 'NotReadableError' }))
+      }) as unknown as Blob
+    const res = await library.importFiles([bad], analyzer)
+    expect(res.imported).toEqual([])
+    expect(res.skipped).toEqual([{ name: 'Nuvem 1.pdf', reason: 'não foi possível ler o arquivo' }])
+  })
+
   it('progresso: concluída continua concluída ao reler, exceto com force', async () => {
     const [issue] = await library.listIssues()
     const p: ReadingProgress = {
