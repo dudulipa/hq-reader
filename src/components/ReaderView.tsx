@@ -1,43 +1,48 @@
 import type { PDFDocumentProxy } from 'pdfjs-dist/legacy/build/pdf.mjs'
-import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { useBackLayer, useDebounced, useElementSize } from '../hooks'
 import {
   buildSpreads,
+  clampZoom,
   computeScale,
   keyToAction,
   spreadIndexOf,
   visualOrder,
   type PageSize
 } from '../pdf/layout'
-import { getPageSize, prefetchPages, renderPage } from '../pdf/pdfRenderer'
+import {
+  cancelAllPrefetches,
+  clearPinnedPageKeys,
+  getPageSize,
+  prefetchPages,
+  renderPage,
+  setPinnedPageKeys,
+  type RenderedPage
+} from '../pdf/pdfRenderer'
 import { useReaderStore } from '../store/useReaderStore'
 import type { FitMode, ViewMode } from '../types'
 import { fullscreenSupported, toggleFullscreen } from '../util'
 import { Icon, type IconName } from './Icon'
 import { Sheet } from './Sheet'
 
-const PAD = 6
+const PAD = 4
+const ZOOM_THRESHOLD = 1.02
 
-/** Toque: terço esquerdo/direito vira a página (respeitando HQ/mangá), centro mostra as barras. */
-function handleTap(e: MouseEvent) {
-  const s = useReaderStore.getState()
-  const x = e.clientX / window.innerWidth
-  if (s.view === 'scroll' || (x > 0.3 && x < 0.7)) {
-    s.toggleChrome()
-    return
-  }
-  const leftSide = x <= 0.3
-  if (leftSide === (s.direction === 'ltr')) s.prev()
-  else s.next()
-}
+// ---------------------------------------------------------------- Página única / dupla (Blob URLs + janela virtualizada)
 
-// ---------------------------------------------------------------- Página única / dupla
-
-function PagedView({ doc, size, containerRef }: {
+function PagedView({
+  doc,
+  size,
+  containerRef,
+  livePinchScaleRef,
+  slotContentRef
+}: {
   doc: PDFDocumentProxy
   size: PageSize
   containerRef: RefObject<HTMLDivElement | null>
+  livePinchScaleRef: RefObject<number>
+  slotContentRef: RefObject<HTMLDivElement | null>
 }) {
   const { numPages, currentPage, view, fit, direction, zoom } = useReaderStore(
     useShallow((s) => ({
@@ -49,70 +54,158 @@ function PagedView({ doc, size, containerRef }: {
       zoom: s.zoom
     }))
   )
-  const slotRef = useRef<HTMLDivElement>(null)
-  /** Spread mostrado por último: ao trocar de página, a tela volta para o começo dela. */
+  const renderZoom = useDebounced(zoom, 180)
   const shownSpread = useRef<string | null>(null)
-  const renderZoom = useDebounced(zoom, 160)
+  const reqSeq = useRef(0)
+
+  const [images, setImages] = useState<RenderedPage[]>([])
   const [shownZoom, setShownZoom] = useState(zoom)
+  const [slowLoading, setSlowLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [retryNonce, setRetryNonce] = useState(0)
+
   const spreads = useMemo(() => buildSpreads(numPages, view === 'double'), [numPages, view])
   const idx = spreadIndexOf(spreads, currentPage)
 
   useEffect(() => {
+    return () => {
+      clearPinnedPageKeys()
+      cancelAllPrefetches()
+    }
+  }, [])
+
+  useEffect(() => {
     if (size.w <= 0 || !spreads[idx]) return
+    const currentReq = ++reqSeq.current
+    const controller = new AbortController()
     let cancelled = false
-    const avail = { w: size.w - PAD * 2, h: size.h - PAD * 2 }
+    let slowTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      if (!cancelled && currentReq === reqSeq.current) setSlowLoading(true)
+    }, 150)
+
+    // Cancela pré-carregamentos antigos imediatamente para priorizar a página atual.
+    cancelAllPrefetches()
+    setError(null)
+
+    const avail = { w: Math.max(1, size.w - PAD * 2), h: Math.max(1, size.h - PAD * 2) }
     const scaleFor = async (pages: number[]): Promise<number> =>
       computeScale(await Promise.all(pages.map((n) => getPageSize(doc, n))), avail, fit, renderZoom)
 
     void (async () => {
       const pages = visualOrder(spreads[idx], direction)
       const scale = await scaleFor(pages)
-      const canvases = await Promise.all(pages.map((n) => renderPage(doc, n, scale)))
-      if (cancelled || !slotRef.current) return
-      // Uma página liberada da memória no meio do caminho sairia em branco: desenha de novo.
-      for (const [i, c] of canvases.entries()) {
-        if (c.width === 0) canvases[i] = await renderPage(doc, pages[i], scale)
+      if (cancelled || currentReq !== reqSeq.current) return
+
+      const rendered = await Promise.all(
+        pages.map((n) => renderPage(doc, n, scale, { signal: controller.signal }))
+      )
+      if (cancelled || currentReq !== reqSeq.current) return
+
+      // Garante decodificação assíncrona antes de trocar o frame para evitar piscar preto.
+      await Promise.all(
+        rendered.map((r) => {
+          const img = new Image()
+          img.decoding = 'async'
+          img.src = r.url
+          return img.decode().catch(() => undefined)
+        })
+      )
+      if (cancelled || currentReq !== reqSeq.current) return
+
+      if (slowTimer) {
+        clearTimeout(slowTimer)
+        slowTimer = null
       }
-      if (cancelled || !slotRef.current) return
-      slotRef.current.replaceChildren(...canvases)
+      setSlowLoading(false)
+      setPinnedPageKeys(rendered.map((r) => r.key))
+      setImages(rendered)
+      setShownZoom(renderZoom)
+      setError(null)
+
       const spreadKey = spreads[idx].join(',')
       if (shownSpread.current !== spreadKey) {
         shownSpread.current = spreadKey
         const el = containerRef.current
-        // Página nova começa do topo (no mangá, pela direita), e não onde a anterior parou.
         if (el) el.scrollTo({ top: 0, left: direction === 'rtl' ? el.scrollWidth : 0 })
       }
-      setShownZoom(renderZoom)
-      setError(null)
-      // Pré-carrega N+1 e N+2 (e a anterior) para virar a página sem espera.
+
+      // Pré-carrega e pré-decodifica apenas vizinhos imediatos [próxima, anterior].
       const jobs: { page: number; scale: number }[] = []
-      for (const sp of [spreads[idx + 1], spreads[idx + 2], spreads[idx - 1]]) {
+      for (const sp of [spreads[idx + 1], spreads[idx - 1]]) {
         if (!sp) continue
         const sc = await scaleFor(sp)
+        if (cancelled || currentReq !== reqSeq.current) return
         jobs.push(...sp.map((page) => ({ page, scale: sc })))
       }
-      if (!cancelled) prefetchPages(doc, jobs)
+      if (!cancelled && currentReq === reqSeq.current) prefetchPages(doc, jobs)
     })().catch((e: unknown) => {
-      if (!cancelled) setError(e instanceof Error ? e.message : String(e))
+      if (cancelled || currentReq !== reqSeq.current) return
+      const name = (e as { name?: string } | null)?.name
+      if (name === 'AbortError' || name === 'RenderingCancelledException') return
+      if (slowTimer) {
+        clearTimeout(slowTimer)
+        slowTimer = null
+      }
+      setSlowLoading(false)
+      setError(e instanceof Error ? e.message : 'Não foi possível carregar esta página.')
     })
+
     return () => {
       cancelled = true
+      controller.abort()
+      if (slowTimer) clearTimeout(slowTimer)
     }
-  }, [doc, spreads, idx, direction, fit, renderZoom, size.w, size.h, containerRef])
+  }, [doc, spreads, idx, direction, fit, renderZoom, size.w, size.h, containerRef, retryNonce])
 
-  // Zoom suave: escala por CSS até a nova renderização ficar pronta.
+  // Escala visual suave enquanto o usuário dá zoom (CSS) até o re-render nítido ficar pronto.
+  const cssScale = zoom !== shownZoom ? zoom / shownZoom : livePinchScaleRef.current || 1
   const zoomStyle =
-    zoom !== shownZoom
-      ? { transform: `scale(${zoom / shownZoom})`, transition: 'transform 100ms ease-out', transformOrigin: 'center center' }
+    cssScale !== 1
+      ? { transform: `scale(${cssScale})`, transition: 'transform 100ms ease-out', transformOrigin: 'center center' }
       : undefined
 
   return (
-    <div className="flex min-h-full w-max min-w-full" style={{ padding: PAD }} onClick={handleTap}>
-      <div ref={slotRef} className="m-auto flex shadow-2xl shadow-black/60" style={zoomStyle} />
+    <div className="relative flex min-h-full w-max min-w-full items-center justify-center bg-black" style={{ padding: PAD }}>
+      <div
+        ref={slotContentRef}
+        className="m-auto flex items-center justify-center"
+        style={zoomStyle}
+      >
+        {images.map((img) => (
+          <img
+            key={img.key}
+            src={img.url}
+            alt=""
+            draggable={false}
+            decoding="async"
+            style={{ width: img.width, height: img.height }}
+            className="block max-w-none select-none bg-black"
+          />
+        ))}
+      </div>
+
+      {slowLoading && !error && (
+        <div className="pointer-events-none fixed inset-0 z-10 flex items-center justify-center">
+          <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-black/75 backdrop-blur-md">
+            <span className="h-5 w-5 animate-spin rounded-full border-2 border-[var(--accent)] border-t-transparent" />
+          </div>
+        </div>
+      )}
+
       {error && (
-        <div className="absolute inset-x-4 top-20 mx-auto max-w-sm rounded bg-red-900/80 px-3 py-2 text-sm text-red-100">
-          Erro ao desenhar a página: {error}
+        <div className="fixed inset-x-6 top-1/2 z-20 mx-auto max-w-xs -translate-y-1/2 rounded-2xl border border-white/10 bg-[#141418]/95 p-5 text-center shadow-2xl backdrop-blur-md">
+          <p className="text-sm font-medium text-[var(--text-primary)]">Erro ao exibir a página</p>
+          <p className="mt-1 text-xs text-[var(--text-secondary)]">{error}</p>
+          <button
+            onClick={(e) => {
+              e.stopPropagation()
+              setError(null)
+              setRetryNonce((n) => n + 1)
+            }}
+            className="mt-4 inline-flex min-h-11 items-center justify-center rounded-xl bg-[var(--accent)] px-5 py-2.5 text-sm font-semibold text-[#0A0A0C] active:brightness-90"
+          >
+            Tentar novamente
+          </button>
         </div>
       )}
     </div>
@@ -121,7 +214,13 @@ function PagedView({ doc, size, containerRef }: {
 
 // ---------------------------------------------------------------- Rolagem contínua (webtoon)
 
-function ScrollPage({ doc, n, base, avail, root }: {
+function ScrollPage({
+  doc,
+  n,
+  base,
+  avail,
+  root
+}: {
   doc: PDFDocumentProxy
   n: number
   base: PageSize
@@ -133,6 +232,10 @@ function ScrollPage({ doc, n, base, avail, root }: {
   const ref = useRef<HTMLDivElement>(null)
   const [visible, setVisible] = useState(false)
   const [real, setReal] = useState<PageSize | null>(null)
+  const [rendered, setRendered] = useState<RenderedPage | null>(null)
+  const [failed, setFailed] = useState(false)
+  const [retryNonce, setRetryNonce] = useState(0)
+
   const scrollFit: FitMode = fit === 'contain' ? 'width' : fit
   const sz = real ?? base
   const scale = computeScale([sz], avail, scrollFit, zoom)
@@ -142,44 +245,79 @@ function ScrollPage({ doc, n, base, avail, root }: {
     if (!el) return
     const io = new IntersectionObserver(([entry]) => setVisible(entry.isIntersecting), {
       root,
-      rootMargin: '1200px 0px'
+      rootMargin: '500px 0px'
     })
     io.observe(el)
     return () => io.disconnect()
   }, [root])
 
   useEffect(() => {
-    // Fora da área visível: solta o canvas para economizar memória do celular.
     if (!visible) {
-      ref.current?.replaceChildren()
+      setRendered(null)
+      setFailed(false)
       return
     }
+    const controller = new AbortController()
     let cancelled = false
+    setFailed(false)
     void (async () => {
-      const size = await getPageSize(doc, n)
+      const pageSize = await getPageSize(doc, n)
       if (cancelled) return
-      setReal(size)
-      const pageScale = computeScale([size], avail, scrollFit, renderZoom)
-      let canvas = await renderPage(doc, n, pageScale)
-      if (canvas.width === 0) canvas = await renderPage(doc, n, pageScale)
-      if (!cancelled && ref.current) ref.current.replaceChildren(canvas)
-    })().catch(() => undefined)
+      setReal(pageSize)
+      const pageScale = computeScale([pageSize], avail, scrollFit, renderZoom)
+      const page = await renderPage(doc, n, pageScale, { signal: controller.signal })
+      if (!cancelled) setRendered(page)
+    })().catch((e: unknown) => {
+      if (cancelled) return
+      const name = (e as { name?: string } | null)?.name
+      if (name === 'AbortError' || name === 'RenderingCancelledException') return
+      setFailed(true)
+    })
     return () => {
       cancelled = true
+      controller.abort()
     }
-  }, [visible, doc, n, scrollFit, renderZoom, avail.w, avail.h])
+  }, [visible, doc, n, scrollFit, renderZoom, avail.w, avail.h, retryNonce])
 
   return (
     <div
       ref={ref}
       data-slot={n}
-      className="shrink-0 overflow-hidden bg-white/[0.03] [&>canvas]:!h-full [&>canvas]:!w-full"
+      className="relative shrink-0 overflow-hidden bg-black"
       style={{ width: Math.floor(sz.w * scale), height: Math.floor(sz.h * scale) }}
-    />
+    >
+      {rendered && (
+        <img
+          src={rendered.url}
+          alt=""
+          draggable={false}
+          decoding="async"
+          className="h-full w-full object-contain"
+        />
+      )}
+      {failed && (
+        <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-[#141418] p-4 text-center">
+          <span className="text-xs text-[var(--text-secondary)]">Falha ao carregar página {n}</span>
+          <button
+            onClick={(e) => {
+              e.stopPropagation()
+              setRetryNonce((v) => v + 1)
+            }}
+            className="min-h-11 rounded-lg bg-white/10 px-4 text-xs font-medium text-white active:bg-white/20"
+          >
+            Tentar novamente
+          </button>
+        </div>
+      )}
+    </div>
   )
 }
 
-function ScrollView({ doc, size, containerRef }: {
+function ScrollView({
+  doc,
+  size,
+  containerRef
+}: {
   doc: PDFDocumentProxy
   size: PageSize
   containerRef: RefObject<HTMLDivElement | null>
@@ -190,11 +328,10 @@ function ScrollView({ doc, size, containerRef }: {
   const avail = useMemo(() => ({ w: size.w, h: size.h }), [size.w, size.h])
 
   useEffect(() => {
-    void getPageSize(doc, 1).then(setBase)
+    void getPageSize(doc, 1).then(setBase).catch(() => undefined)
   }, [doc])
 
   const columnRef = useRef<HTMLDivElement>(null)
-  /** Página no ponto de leitura (40% da altura) e quanto dela já passou: usado para não perder o lugar. */
   const anchor = useRef<{ page: number; frac: number } | null>(null)
 
   const captureAnchor = (root: HTMLElement): number => {
@@ -211,7 +348,6 @@ function ScrollView({ doc, size, containerRef }: {
     return page
   }
 
-  // Navegação explícita (slider, progresso salvo) → rola até a página.
   useEffect(() => {
     if (!base) return
     const root = containerRef.current
@@ -220,8 +356,6 @@ function ScrollView({ doc, size, containerRef }: {
     if (root) captureAnchor(root)
   }, [jumpNonce, base, containerRef])
 
-  // Zoom, girar o celular ou páginas com tamanho diferente mudam a altura de tudo:
-  // mantém a mesma página no ponto de leitura em vez de pular para outra.
   useEffect(() => {
     const root = containerRef.current
     const column = columnRef.current
@@ -238,7 +372,6 @@ function ScrollView({ doc, size, containerRef }: {
     return () => ro.disconnect()
   }, [base, containerRef])
 
-  // Página atual = a que cruza 40% da altura visível. No fim da rolagem: última página e tela de fim.
   useEffect(() => {
     const root = containerRef.current
     if (!root || !base) return
@@ -271,7 +404,7 @@ function ScrollView({ doc, size, containerRef }: {
 
   if (!base || !containerRef.current) return null
   return (
-    <div ref={columnRef} className="flex w-max min-w-full flex-col items-center gap-0.5" onClick={handleTap}>
+    <div ref={columnRef} className="flex w-max min-w-full flex-col items-center gap-0.5 bg-black">
       {Array.from({ length: numPages }, (_, i) => (
         <ScrollPage key={i + 1} doc={doc} n={i + 1} base={base} avail={avail} root={containerRef.current!} />
       ))}
@@ -281,23 +414,29 @@ function ScrollView({ doc, size, containerRef }: {
 
 // ---------------------------------------------------------------- Barras e ajustes
 
-function Segmented<T extends string>({ value, options, onChange }: {
+function Segmented<T extends string>({
+  value,
+  options,
+  onChange
+}: {
   value: T
   options: { id: T; label: string; icon?: IconName }[]
   onChange(v: T): void
 }) {
   return (
-    <div className="flex rounded-xl bg-white/5 p-1">
+    <div className="flex rounded-xl bg-[var(--bg-segmented)] p-1">
       {options.map((o) => (
         <button
           key={o.id}
           onClick={() => onChange(o.id)}
-          className={`flex flex-1 flex-col items-center gap-1 rounded-lg px-1 py-2 text-[11px] ${
-            value === o.id ? 'bg-accent text-ink' : 'text-neutral-300 active:bg-white/10'
+          className={`flex min-h-11 flex-1 flex-col items-center justify-center gap-1 rounded-[9px] px-1 py-2 text-[11px] font-medium transition-colors ${
+            value === o.id
+              ? 'bg-[var(--bg-segmented-active)] text-[var(--accent)] shadow-sm'
+              : 'text-[var(--text-secondary)] active:bg-white/5'
           }`}
         >
-          {o.icon && <Icon name={o.icon} size={18} />}
-          {o.label}
+          {o.icon && <Icon name={o.icon} size={17} />}
+          <span>{o.label}</span>
         </button>
       ))}
     </div>
@@ -306,7 +445,7 @@ function Segmented<T extends string>({ value, options, onChange }: {
 
 const Row = ({ label, children }: { label: string; children: ReactNode }) => (
   <div className="px-3 py-2">
-    <div className="mb-1.5 text-xs font-medium uppercase tracking-wider text-neutral-500">{label}</div>
+    <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)]">{label}</div>
     {children}
   </div>
 )
@@ -314,7 +453,7 @@ const Row = ({ label, children }: { label: string; children: ReactNode }) => (
 function ReaderSettings({ onClose }: { onClose(): void }) {
   const r = useReaderStore()
   return (
-    <Sheet title="Leitura" onClose={onClose}>
+    <Sheet title="Ajustes de leitura" onClose={onClose}>
       <Row label="Modo">
         <Segmented<ViewMode>
           value={r.view}
@@ -338,33 +477,47 @@ function ReaderSettings({ onClose }: { onClose(): void }) {
           ]}
         />
       </Row>
-      <Row label="Direção de leitura">
+      <Row label="Direção">
         <Segmented
           value={r.direction}
           onChange={r.setDirection}
           options={[
-            { id: 'ltr', label: 'HQ  →' },
-            { id: 'rtl', label: '←  Mangá' }
+            { id: 'ltr', label: 'HQ →' },
+            { id: 'rtl', label: '← Mangá' }
           ]}
         />
       </Row>
-      <Row label="Zoom (ou pinça com dois dedos)">
+      <Row label="Zoom (pinça ou duplo toque)">
         <div className="flex items-center gap-2">
-          <button onClick={() => r.zoomBy(1 / 1.2)} className="rounded-xl bg-white/5 p-3 active:bg-white/10" aria-label="Diminuir zoom">
+          <button
+            onClick={() => r.zoomBy(1 / 1.2)}
+            className="flex min-h-11 min-w-11 items-center justify-center rounded-xl bg-white/[0.06] text-[var(--text-primary)] active:bg-white/15"
+            aria-label="Diminuir zoom"
+          >
             <Icon name="minus" />
           </button>
-          <button onClick={() => r.setZoom(1)} className="flex-1 rounded-xl bg-white/5 py-3 text-sm tabular-nums active:bg-white/10">
+          <button
+            onClick={() => r.setZoom(1)}
+            className="min-h-11 flex-1 rounded-xl bg-white/[0.06] py-3 text-sm font-medium tabular-nums text-[var(--text-primary)] active:bg-white/15"
+          >
             {Math.round(r.zoom * 100)}%
           </button>
-          <button onClick={() => r.zoomBy(1.2)} className="rounded-xl bg-white/5 p-3 active:bg-white/10" aria-label="Aumentar zoom">
+          <button
+            onClick={() => r.zoomBy(1.2)}
+            className="flex min-h-11 min-w-11 items-center justify-center rounded-xl bg-white/[0.06] text-[var(--text-primary)] active:bg-white/15"
+            aria-label="Aumentar zoom"
+          >
             <Icon name="plus" />
           </button>
         </div>
       </Row>
       <div className="flex gap-2 px-3 pb-1 pt-2">
         {fullscreenSupported() && (
-          <button onClick={toggleFullscreen} className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-white/5 py-3 text-sm active:bg-white/10">
-            <Icon name="maximize" size={18} /> Tela cheia
+          <button
+            onClick={toggleFullscreen}
+            className="flex min-h-11 flex-1 items-center justify-center gap-2 rounded-xl bg-white/[0.06] py-3 text-sm font-medium text-[var(--text-primary)] active:bg-white/15"
+          >
+            <Icon name="maximize" size={17} /> Tela cheia
           </button>
         )}
         <button
@@ -372,36 +525,63 @@ function ReaderSettings({ onClose }: { onClose(): void }) {
             onClose()
             void r.openNextIssue()
           }}
-          className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-white/5 py-3 text-sm active:bg-white/10"
+          className="flex min-h-11 flex-1 items-center justify-center gap-2 rounded-xl bg-white/[0.06] py-3 text-sm font-medium text-[var(--text-primary)] active:bg-white/15"
         >
-          <Icon name="skip" size={18} /> Próxima edição
+          <Icon name="skip" size={17} /> Próxima edição
         </button>
       </div>
     </Sheet>
   )
 }
 
-function TopBar({ onSettings }: { onSettings(): void }) {
-  const { issue, close } = useReaderStore(useShallow((s) => ({ issue: s.issue, close: s.close })))
+function TopBar({ visible, onSettings }: { visible: boolean; onSettings(): void }) {
+  const { issue, close, view, setView } = useReaderStore(
+    useShallow((s) => ({ issue: s.issue, close: s.close, view: s.view, setView: s.setView }))
+  )
+  const modeLabel = view === 'single' ? 'Única' : view === 'double' ? 'Dupla' : 'Rolagem'
+  const cycleMode = () => {
+    const next: ViewMode = view === 'single' ? 'scroll' : view === 'scroll' ? 'double' : 'single'
+    setView(next)
+  }
+
   return (
-    <div className="absolute inset-x-0 top-0 z-20 bg-gradient-to-b from-black/90 via-black/70 to-transparent px-2 pb-6 pt-[max(0.5rem,env(safe-area-inset-top))]">
+    <div
+      className={`fixed inset-x-0 top-0 z-20 border-b border-white/[0.08] bg-black/80 px-2 pb-2.5 pt-[max(10px,env(safe-area-inset-top))] backdrop-blur-xl transition-all duration-200 motion-reduce:transition-none ${
+        visible ? 'translate-y-0 opacity-100' : 'pointer-events-none -translate-y-3 opacity-0'
+      }`}
+    >
       <div className="flex items-center gap-1">
-        <button onClick={close} aria-label="Voltar à biblioteca" className="rounded-full p-2.5 active:bg-white/10">
+        <button
+          onClick={close}
+          aria-label="Voltar à biblioteca"
+          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[var(--text-primary)] active:bg-white/10"
+        >
           <Icon name="arrowLeft" size={22} />
         </button>
-        <div className="min-w-0 flex-1">
-          <div className="truncate text-[15px] font-semibold text-white">{issue?.title}</div>
-          <div className="truncate text-xs text-neutral-400">{issue?.series}</div>
+        <div className="min-w-0 flex-1 px-1">
+          <div className="truncate text-[15px] font-semibold leading-tight text-[var(--text-primary)]">{issue?.title}</div>
+          <div className="truncate text-[12px] text-[var(--text-secondary)]">{issue?.series}</div>
         </div>
-        <button onClick={onSettings} aria-label="Ajustes de leitura" className="rounded-full p-2.5 active:bg-white/10">
-          <Icon name="sliders" size={22} />
+        <button
+          onClick={cycleMode}
+          aria-label={`Modo: ${modeLabel}`}
+          className="flex h-9 shrink-0 items-center rounded-full border border-white/12 bg-white/[0.06] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] active:bg-white/15"
+        >
+          {modeLabel}
+        </button>
+        <button
+          onClick={onSettings}
+          aria-label="Ajustes de leitura"
+          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[var(--text-primary)] active:bg-white/10"
+        >
+          <Icon name="sliders" size={20} />
         </button>
       </div>
     </div>
   )
 }
 
-function BottomBar() {
+function BottomBar({ visible }: { visible: boolean }) {
   const r = useReaderStore(
     useShallow((s) => ({
       numPages: s.numPages,
@@ -413,33 +593,75 @@ function BottomBar() {
       prev: s.prev
     }))
   )
+  const [scrubPage, setScrubPage] = useState<number | null>(null)
+  const draggingRef = useRef(false)
+
   if (!r.numPages) return null
-  let label = `${r.currentPage} / ${r.numPages}`
+
+  const activePage = scrubPage ?? r.currentPage
+  let label = `Página ${activePage} de ${r.numPages}`
   if (r.view === 'double') {
     const spreads = buildSpreads(r.numPages, true)
-    label = `${spreads[spreadIndexOf(spreads, r.currentPage)].join('–')} / ${r.numPages}`
+    label = `Págs. ${spreads[spreadIndexOf(spreads, activePage)].join('–')} de ${r.numPages}`
   }
+
   const leftAction = r.direction === 'ltr' ? r.prev : r.next
   const rightAction = r.direction === 'ltr' ? r.next : r.prev
+
+  const commitScrub = (val: number) => {
+    draggingRef.current = false
+    setScrubPage(null)
+    if (val !== r.currentPage) r.goTo(val)
+  }
+
   return (
-    <div className="absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/90 via-black/70 to-transparent px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-8">
-      <div className="mb-1 text-center text-xs tabular-nums text-neutral-300">{label}</div>
-      <div className="flex items-center gap-2">
-        <button onClick={leftAction} aria-label="Página à esquerda" className="rounded-full p-2 active:bg-white/10">
-          <Icon name="chevronRight" size={22} className="rotate-180" />
+    <div
+      className={`fixed inset-x-0 bottom-0 z-20 border-t border-white/[0.08] bg-black/82 px-3 pb-[max(12px,env(safe-area-inset-bottom))] pt-2.5 backdrop-blur-xl transition-all duration-200 motion-reduce:transition-none ${
+        visible ? 'translate-y-0 opacity-100' : 'pointer-events-none translate-y-3 opacity-0'
+      }`}
+    >
+      <div className="mb-1 text-center text-[12px] font-medium tabular-nums text-[var(--text-secondary)]">{label}</div>
+      <div className="flex items-center gap-1.5">
+        <button
+          onClick={leftAction}
+          aria-label="Página à esquerda"
+          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[var(--text-primary)] active:bg-white/10"
+        >
+          <Icon name="chevronRight" size={20} className="rotate-180" />
         </button>
         <input
           type="range"
           min={1}
           max={r.numPages}
-          value={r.currentPage}
+          value={activePage}
           dir={r.direction}
-          onChange={(e) => r.goTo(Number(e.target.value))}
-          className="h-8 flex-1 accent-amber-400"
+          onInput={(e) => {
+            const val = Number((e.target as HTMLInputElement).value)
+            draggingRef.current = true
+            setScrubPage(val)
+          }}
+          onChange={(e) => {
+            const val = Number(e.target.value)
+            setScrubPage(val)
+            // Em navegação por teclado/acessibilidade, aplica imediatamente.
+            if (!draggingRef.current) r.goTo(val)
+          }}
+          onPointerUp={(e) => commitScrub(Number((e.target as HTMLInputElement).value))}
+          onTouchEnd={(e) => commitScrub(Number((e.target as HTMLInputElement).value))}
+          onMouseUp={(e) => commitScrub(Number((e.target as HTMLInputElement).value))}
+          onPointerCancel={() => {
+            draggingRef.current = false
+            setScrubPage(null)
+          }}
+          className="reader-scrubber h-10 flex-1"
           aria-label="Ir para página"
         />
-        <button onClick={rightAction} aria-label="Página à direita" className="rounded-full p-2 active:bg-white/10">
-          <Icon name="chevronRight" size={22} />
+        <button
+          onClick={rightAction}
+          aria-label="Página à direita"
+          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[var(--text-primary)] active:bg-white/10"
+        >
+          <Icon name="chevronRight" size={20} />
         </button>
       </div>
     </div>
@@ -449,24 +671,36 @@ function BottomBar() {
 function EndOfIssue() {
   const { openNextIssue, close, goTo, prev } = useReaderStore()
   return (
-    <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/75 p-6 backdrop-blur-sm" onClick={prev}>
-      <div className="w-full max-w-xs rounded-2xl bg-panel p-6 text-center shadow-2xl ring-1 ring-white/10" onClick={(e) => e.stopPropagation()}>
-        <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-emerald-600 text-white">
+    <div
+      className="fixed inset-0 z-30 flex items-center justify-center bg-black/80 p-6 backdrop-blur-sm"
+      onClick={prev}
+    >
+      <div
+        className="w-full max-w-xs rounded-2xl border border-white/[0.08] bg-[var(--bg-surface-1)] p-6 text-center shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-emerald-600/90 text-white">
           <Icon name="check" size={26} />
         </div>
-        <h2 className="text-lg font-semibold text-white">Fim da edição</h2>
-        <p className="mt-1 text-sm text-neutral-400">Marcada como lida.</p>
+        <h2 className="text-lg font-semibold text-[var(--text-primary)]">Fim da edição</h2>
+        <p className="mt-1 text-sm text-[var(--text-secondary)]">Marcada como lida.</p>
         <div className="mt-5 space-y-2">
           <button
             onClick={() => void openNextIssue()}
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-accent py-3 font-semibold text-ink active:brightness-90"
+            className="flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-[var(--accent)] py-3 font-semibold text-[#0A0A0C] active:brightness-90"
           >
-            <Icon name="skip" size={16} /> Próxima Edição
+            <Icon name="skip" size={16} /> Próxima edição
           </button>
-          <button onClick={() => goTo(1)} className="w-full rounded-xl bg-white/5 py-3 text-sm active:bg-white/10">
+          <button
+            onClick={() => goTo(1)}
+            className="min-h-11 w-full rounded-xl bg-white/[0.06] py-3 text-sm font-medium text-[var(--text-primary)] active:bg-white/15"
+          >
             Reler do início
           </button>
-          <button onClick={close} className="w-full rounded-xl py-3 text-sm text-neutral-400 active:text-white">
+          <button
+            onClick={close}
+            className="min-h-11 w-full rounded-xl py-3 text-sm text-[var(--text-secondary)] active:text-white"
+          >
             Voltar à biblioteca
           </button>
         </div>
@@ -475,7 +709,7 @@ function EndOfIssue() {
   )
 }
 
-// ---------------------------------------------------------------- Leitor
+// ---------------------------------------------------------------- Leitor principal
 
 export function ReaderView() {
   const { doc, view, loading, error, notice, atEnd, chrome, close, dismissNotice } = useReaderStore(
@@ -492,13 +726,15 @@ export function ReaderView() {
     }))
   )
   const containerRef = useRef<HTMLDivElement>(null)
+  const slotContentRef = useRef<HTMLDivElement>(null)
+  const livePinchScaleRef = useRef(1)
   const size = useElementSize(containerRef)
   const [settingsOpen, setSettingsOpen] = useState(false)
 
   // Botão/gesto Voltar do celular fecha o leitor.
   useBackLayer(true, close)
 
-  // Teclado (no computador): ← → Espaço F + - Home End Esc
+  // Teclado (desktop): ← → Espaço F + - Home End Esc
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null
@@ -526,31 +762,123 @@ export function ReaderView() {
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
-  // Toque: deslizar vira a página, pinça com dois dedos dá zoom. Ctrl + roda no computador.
+  // Gestos unificados: pinça suave (CSS transform), pan quando zoom > 1x, swipe, duplo toque e zonas de toque (25/50/25).
   useEffect(() => {
     const el = containerRef.current
     if (!el) return
+
     let start: { x: number; y: number; t: number } | null = null
-    let pinch: { dist: number; zoom: number } | null = null
+    let moved = false
+    let pinch: { dist: number; startZoom: number; lastRatio: number } | null = null
+    let lastPinchEndAt = 0
+    let lastTap: { x: number; y: number; t: number } | null = null
+    let singleTapTimer: ReturnType<typeof setTimeout> | null = null
+
     const distance = (t: TouchList) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY)
+
+    const clearPendingTap = () => {
+      if (singleTapTimer) {
+        clearTimeout(singleTapTimer)
+        singleTapTimer = null
+      }
+    }
+
+    const executeSingleTap = (clientX: number) => {
+      const s = useReaderStore.getState()
+      const rect = el.getBoundingClientRect()
+      const x = (clientX - rect.left) / Math.max(1, rect.width)
+      const isZoomed = s.zoom > ZOOM_THRESHOLD
+
+      // Em modo rolagem ou enquanto ampliado (>1x), evita troca acidental de página nas bordas.
+      if (s.view === 'scroll' || isZoomed) {
+        s.toggleChrome()
+        return
+      }
+      if (x > 0.25 && x < 0.75) {
+        s.toggleChrome()
+        return
+      }
+      const leftSide = x <= 0.25
+      if (leftSide === (s.direction === 'ltr')) s.prev()
+      else s.next()
+    }
+
+    const registerTap = (clientX: number, clientY: number) => {
+      const now = Date.now()
+      if (
+        lastTap &&
+        now - lastTap.t < 260 &&
+        Math.hypot(clientX - lastTap.x, clientY - lastTap.y) < 32
+      ) {
+        // Duplo toque: alterna zoom 1x ↔ 2x sem disparar troca de página ou HUD.
+        clearPendingTap()
+        lastTap = null
+        const s = useReaderStore.getState()
+        if (s.view !== 'scroll') {
+          s.setZoom(s.zoom > ZOOM_THRESHOLD ? 1 : 2)
+        }
+        return
+      }
+      lastTap = { x: clientX, y: clientY, t: now }
+      clearPendingTap()
+      singleTapTimer = setTimeout(() => {
+        singleTapTimer = null
+        lastTap = null
+        executeSingleTap(clientX)
+      }, 220)
+    }
 
     const onStart = (e: TouchEvent) => {
       if (e.touches.length === 2) {
-        pinch = { dist: distance(e.touches), zoom: useReaderStore.getState().zoom }
+        clearPendingTap()
+        lastTap = null
         start = null
+        pinch = {
+          dist: Math.max(1, distance(e.touches)),
+          startZoom: useReaderStore.getState().zoom,
+          lastRatio: 1
+        }
       } else if (e.touches.length === 1 && !pinch) {
         start = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: Date.now() }
+        moved = false
       }
     }
+
     const onMove = (e: TouchEvent) => {
       if (pinch && e.touches.length === 2) {
         e.preventDefault()
-        useReaderStore.getState().setZoom((pinch.zoom * distance(e.touches)) / pinch.dist)
+        const rawRatio = distance(e.touches) / pinch.dist
+        const nextZoom = clampZoom(pinch.startZoom * rawRatio)
+        const clampedRatio = nextZoom / pinch.startZoom
+        pinch.lastRatio = clampedRatio
+        livePinchScaleRef.current = clampedRatio
+        if (slotContentRef.current) {
+          slotContentRef.current.style.transition = 'none'
+          slotContentRef.current.style.transform = `scale(${clampedRatio})`
+          slotContentRef.current.style.transformOrigin = 'center center'
+        }
+        return
+      }
+      if (start && e.touches.length === 1) {
+        const dx = e.touches[0].clientX - start.x
+        const dy = e.touches[0].clientY - start.y
+        if (Math.hypot(dx, dy) > 10) moved = true
       }
     }
+
     const onEnd = (e: TouchEvent) => {
       if (pinch) {
-        if (e.touches.length === 0) pinch = null
+        if (e.touches.length === 0) {
+          const finalZoom = clampZoom(pinch.startZoom * pinch.lastRatio)
+          pinch = null
+          livePinchScaleRef.current = 1
+          lastPinchEndAt = Date.now()
+          if (slotContentRef.current) {
+            slotContentRef.current.style.transform = ''
+            slotContentRef.current.style.transition = ''
+          }
+          useReaderStore.getState().setZoom(finalZoom)
+        }
         return
       }
       if (!start) return
@@ -558,76 +886,138 @@ export function ReaderView() {
       const dx = t.clientX - start.x
       const dy = t.clientY - start.y
       const dt = Date.now() - start.t
+      const wasTap = !moved && dt < 350
       start = null
+
+      // Evita cliques fantasmas logo após terminar pinça.
+      if (Date.now() - lastPinchEndAt < 250) return
+
+      if (wasTap) {
+        // Ignora toques que caíram dentro de botões/overlays.
+        const target = e.target as HTMLElement | null
+        if (target?.closest('button, input, [role="dialog"]')) return
+        registerTap(t.clientX, t.clientY)
+        return
+      }
+
       const s = useReaderStore.getState()
-      if (s.view === 'scroll' || dt > 700 || Math.abs(dx) < 50 || Math.abs(dx) < Math.abs(dy) * 1.5) return
-      if (el.scrollWidth > el.clientWidth + 2) return // com zoom, o gesto horizontal move a página
+      // Enquanto com zoom > 1x ou rolando horizontalmente, nunca dispara troca de página por arraste.
+      if (s.view === 'scroll' || s.zoom > ZOOM_THRESHOLD) return
+      if (el.scrollWidth > el.clientWidth + 2) return
+      if (dt > 650 || Math.abs(dx) < 50 || Math.abs(dx) < Math.abs(dy) * 1.5) return
+
+      clearPendingTap()
       const forward = dx < 0 === (s.direction === 'ltr')
       if (forward) s.next()
       else s.prev()
     }
+
     const onCancel = () => {
       start = null
-      pinch = null
+      if (pinch) {
+        pinch = null
+        livePinchScaleRef.current = 1
+        if (slotContentRef.current) {
+          slotContentRef.current.style.transform = ''
+          slotContentRef.current.style.transition = ''
+        }
+      }
+      clearPendingTap()
     }
+
+    // Clique por mouse no desktop (não duplica em dispositivos touch).
+    const onClick = (e: MouseEvent) => {
+      if (Date.now() - lastPinchEndAt < 300) return
+      if ('sourceCapabilities' in e && (e as MouseEvent & { sourceCapabilities?: { firesTouchEvents?: boolean } }).sourceCapabilities?.firesTouchEvents) {
+        return
+      }
+      // Em WebKit/iOS touch já foi tratado no touchend; evita duplo disparo.
+      if (window.matchMedia?.('(pointer: coarse)').matches) return
+      const target = e.target as HTMLElement | null
+      if (target?.closest('button, input, [role="dialog"]')) return
+      executeSingleTap(e.clientX)
+    }
+
     const onWheel = (e: WheelEvent) => {
       if (!e.ctrlKey) return
       e.preventDefault()
       useReaderStore.getState().zoomBy(e.deltaY < 0 ? 1.1 : 1 / 1.1)
     }
-    // Safari: impede o zoom nativo da página inteira.
+
     const blockGesture = (e: Event) => e.preventDefault()
 
     el.addEventListener('touchstart', onStart, { passive: true })
     el.addEventListener('touchmove', onMove, { passive: false })
     el.addEventListener('touchend', onEnd, { passive: true })
     el.addEventListener('touchcancel', onCancel)
+    el.addEventListener('click', onClick)
     el.addEventListener('wheel', onWheel, { passive: false })
     document.addEventListener('gesturestart', blockGesture)
     return () => {
+      clearPendingTap()
       el.removeEventListener('touchstart', onStart)
       el.removeEventListener('touchmove', onMove)
       el.removeEventListener('touchend', onEnd)
       el.removeEventListener('touchcancel', onCancel)
+      el.removeEventListener('click', onClick)
       el.removeEventListener('wheel', onWheel)
       document.removeEventListener('gesturestart', blockGesture)
     }
   }, [])
 
+  const hudVisible = chrome || loading || Boolean(error)
+
   return (
-    <div className="fixed inset-0 bg-black">
+    <div className="reader-viewport fixed inset-0 w-full overflow-hidden bg-black overscroll-none">
       <div
         ref={containerRef}
-        className="absolute inset-0 overflow-auto pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] pt-[env(safe-area-inset-top)] [touch-action:pan-x_pan-y]"
+        className="absolute inset-0 h-full w-full overflow-auto bg-black overscroll-none pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] pt-[env(safe-area-inset-top)] [touch-action:pan-x_pan-y]"
       >
         {loading && (
-          <div className="flex h-full items-center justify-center gap-3 text-neutral-400">
-            <span className="h-6 w-6 animate-spin rounded-full border-2 border-accent border-t-transparent" />
+          <div className="flex h-full items-center justify-center gap-3 bg-black text-sm text-[var(--text-secondary)]">
+            <span className="h-5 w-5 animate-spin rounded-full border-2 border-[var(--accent)] border-t-transparent" />
             Abrindo edição…
           </div>
         )}
         {error && (
-          <div className="flex h-full items-center justify-center p-6">
-            <div className="max-w-sm rounded-xl border border-red-500/30 bg-red-500/10 p-6 text-center">
-              <p className="text-red-200">{error}</p>
-              <button onClick={close} className="mt-4 rounded-xl bg-white/10 px-4 py-2.5 text-sm active:bg-white/15">
+          <div className="flex h-full items-center justify-center bg-black p-6">
+            <div className="max-w-sm rounded-2xl border border-red-500/30 bg-[#141418] p-6 text-center">
+              <p className="text-sm text-red-200">{error}</p>
+              <button
+                onClick={close}
+                className="mt-4 min-h-11 rounded-xl bg-white/10 px-5 py-2.5 text-sm font-medium text-white active:bg-white/20"
+              >
                 Voltar à biblioteca
               </button>
             </div>
           </div>
         )}
-        {doc && !error && size.w > 0 && view !== 'scroll' && <PagedView doc={doc} size={size} containerRef={containerRef} />}
-        {doc && !error && size.w > 0 && view === 'scroll' && <ScrollView doc={doc} size={size} containerRef={containerRef} />}
+        {doc && !error && size.w > 0 && view !== 'scroll' && (
+          <PagedView
+            doc={doc}
+            size={size}
+            containerRef={containerRef}
+            livePinchScaleRef={livePinchScaleRef}
+            slotContentRef={slotContentRef}
+          />
+        )}
+        {doc && !error && size.w > 0 && view === 'scroll' && (
+          <ScrollView doc={doc} size={size} containerRef={containerRef} />
+        )}
       </div>
 
-      {(chrome || loading || error) && <TopBar onSettings={() => setSettingsOpen(true)} />}
-      {chrome && !loading && !error && <BottomBar />}
+      <TopBar visible={hudVisible} onSettings={() => setSettingsOpen(true)} />
+      {!loading && !error && <BottomBar visible={chrome} />}
       {atEnd && <EndOfIssue />}
       {settingsOpen && <ReaderSettings onClose={() => setSettingsOpen(false)} />}
       {notice && (
-        <div className="absolute inset-x-4 bottom-28 z-40 mx-auto flex max-w-sm items-center gap-3 rounded-xl bg-neutral-800 px-4 py-3 text-sm text-neutral-100 shadow-xl ring-1 ring-white/10">
+        <div className="fixed inset-x-4 bottom-[max(6.5rem,calc(env(safe-area-inset-bottom)+5.5rem))] z-40 mx-auto flex max-w-sm items-center gap-3 rounded-xl border border-white/10 bg-[#1E1E24]/95 px-4 py-3 text-sm text-[var(--text-primary)] shadow-2xl backdrop-blur-md">
           <span className="flex-1">{notice}</span>
-          <button onClick={dismissNotice} aria-label="Fechar" className="text-neutral-400">
+          <button
+            onClick={dismissNotice}
+            aria-label="Fechar"
+            className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-secondary)] active:bg-white/10"
+          >
             <Icon name="x" size={16} />
           </button>
         </div>

@@ -1,32 +1,49 @@
 import type { ReactNode } from 'react'
 import { Icon, type IconName } from './Icon'
 
-/** Painel que sobe da parte de baixo da tela (padrão de menus no celular). */
+/** Painel inferior estilo iOS com borda sutil e área segura. */
 export function Sheet({ title, onClose, children }: { title?: string; onClose(): void; children: ReactNode }) {
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 sm:items-center" onClick={onClose}>
+    <div
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 backdrop-blur-[2px] sm:items-center"
+      onClick={onClose}
+    >
       <div
-        className="w-full max-w-md rounded-t-2xl bg-panel pb-[max(1rem,env(safe-area-inset-bottom))] shadow-2xl ring-1 ring-white/10 sm:rounded-2xl"
+        className="w-full max-w-md rounded-t-2xl border border-white/[0.08] bg-[var(--bg-surface-1)] pb-[max(1rem,env(safe-area-inset-bottom))] shadow-2xl sm:rounded-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="mx-auto mt-2 h-1 w-10 rounded-full bg-white/20 sm:hidden" />
-        {title && <h3 className="truncate px-5 pb-1 pt-3 text-sm font-semibold text-neutral-300">{title}</h3>}
-        <div className="px-2 pt-1">{children}</div>
+        <div className="mx-auto mt-2.5 h-1 w-9 rounded-full bg-white/20 sm:hidden" />
+        {title && (
+          <h3 className="truncate border-b border-white/[0.06] px-5 pb-3 pt-3.5 text-[15px] font-semibold text-[var(--text-primary)]">
+            {title}
+          </h3>
+        )}
+        <div className="px-2 pt-2">{children}</div>
       </div>
     </div>
   )
 }
 
-export function SheetItem({ icon, label, danger, onClick }: { icon: IconName; label: string; danger?: boolean; onClick(): void }) {
+export function SheetItem({
+  icon,
+  label,
+  danger,
+  onClick
+}: {
+  icon: IconName
+  label: string
+  danger?: boolean
+  onClick(): void
+}) {
   return (
     <button
       onClick={onClick}
-      className={`flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left text-[15px] active:bg-white/10 ${
-        danger ? 'text-red-400' : 'text-neutral-100'
+      className={`flex min-h-11 w-full items-center gap-3 rounded-xl px-3 py-3 text-left text-[15px] transition-colors active:bg-white/10 ${
+        danger ? 'text-red-400' : 'text-[var(--text-primary)]'
       }`}
     >
-      <Icon name={icon} size={20} />
-      {label}
+      <Icon name={icon} size={20} className={danger ? 'text-red-400' : 'text-[var(--text-secondary)]'} />
+      <span>{label}</span>
     </button>
   )
 }
